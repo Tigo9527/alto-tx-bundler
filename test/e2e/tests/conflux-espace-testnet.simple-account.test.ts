@@ -13,6 +13,7 @@ import { generatePrivateKey, privateKeyToAccount } from "viem/accounts"
 import { expect, inject, test } from "vitest"
 import { getPredictedSimpleAccountAddress } from "../src/conflux-espace/contracts.js"
 import { MIN_SIMPLE_ACCOUNT_BALANCE } from "../src/conflux-espace/chain.js"
+import {op} from "./userOpExample.js";
 
 test("conflux eSpace testnet can deploy and execute with EntryPoint v0.8", async () => {
     const rpcUrl = inject("confluxEspaceRpc")
@@ -22,6 +23,8 @@ test("conflux eSpace testnet can deploy and execute with EntryPoint v0.8", async
     const factoryAddress = inject("confluxEspaceSimpleAccountFactoryV08")
     const ownerPrivateKey = inject("confluxEspaceOwnerPrivateKey")
     const bundlerPrivateKey = inject("confluxEspaceBundlerPrivateKey")
+
+    console.log(`entryPoint: ${entryPoint}`)
 
     const chain = defineChain({
         id: chainId,
@@ -47,7 +50,9 @@ test("conflux eSpace testnet can deploy and execute with EntryPoint v0.8", async
     })
 
     const owner = privateKeyToAccount(ownerPrivateKey)
+    console.log(`owner ${owner.address}`)
     const bundlerSigner = privateKeyToAccount(bundlerPrivateKey)
+    console.log(`bundlerSigner: ${bundlerSigner.address}`)
 
     const account = await toSimpleSmartAccount({
         client: publicClient,
@@ -58,6 +63,8 @@ test("conflux eSpace testnet can deploy and execute with EntryPoint v0.8", async
         factoryAddress,
         owner
     })
+    console.log(`smart account client ${account.address}`)
+
 
     const predictedAddress = await getPredictedSimpleAccountAddress({
         publicClient,
@@ -81,6 +88,7 @@ test("conflux eSpace testnet can deploy and execute with EntryPoint v0.8", async
             to: account.address,
             value: MIN_SIMPLE_ACCOUNT_BALANCE - accountBalance
         })
+        console.log(`send fund from bundler wallet to ${account.address} , hash ${fundHash}`)
 
         await publicClient.waitForTransactionReceipt({
             hash: fundHash
@@ -88,6 +96,7 @@ test("conflux eSpace testnet can deploy and execute with EntryPoint v0.8", async
     }
 
     const recipient = privateKeyToAccount(generatePrivateKey()).address
+    console.log(`recipient: ${recipient}`);
     const transferValue = parseEther("0.0001")
     const recipientBalanceBefore = await publicClient.getBalance({
         address: recipient
@@ -112,13 +121,16 @@ test("conflux eSpace testnet can deploy and execute with EntryPoint v0.8", async
         }
     })
 
+    let sendEth = {
+        to: recipient as Address,
+        value: transferValue,
+        data: "0x"
+    };
+    smartAccountClient.sendUserOperation({calls: [op(account.address, recipient)[0]]});
     const userOpHash = await smartAccountClient.sendUserOperation({
         calls: [
-            {
-                to: recipient as Address,
-                value: transferValue,
-                data: "0x"
-            }
+            sendEth as any,
+            ...op(account.address, recipient)
         ]
     })
 

@@ -29,14 +29,15 @@ export default async function setup({ provide }) {
         publicClient,
         walletClient
     })
-
-    const bundler = await startConfluxEspaceBundler({
-        env,
-        entryPoint: deployed.entryPoint
-    })
+    //
+    // const bundler = await startConfluxEspaceBundler({
+    //     env,
+    //     entryPoint: deployed.entryPoint
+    // })
 
     provide("confluxEspaceRpc", env.rpcUrl)
-    provide("confluxEspaceAltoRpc", bundler.altoRpc)
+    // provide("confluxEspaceAltoRpc", bundler.altoRpc)
+    provide("confluxEspaceAltoRpc", 'https://aa-bundle.confluxrpc.org/')
     provide("confluxEspaceChainId", chain.id)
     provide("confluxEspaceEntryPointV08", deployed.entryPoint)
     provide(
@@ -47,7 +48,8 @@ export default async function setup({ provide }) {
     provide("confluxEspaceBundlerPrivateKey", env.bundlerPrivateKey)
 
     return async () => {
-        await bundler.stop()
+        // await bundler.stop()
+        console.log(`stop bundler`)
     }
 }
 

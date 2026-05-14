@@ -12,9 +12,11 @@
  *                           (default: Anvil dev account #0)
  *   --fund-amount   <eth>   ETH to send to each unfunded account  (default: 0.1)
  *   --count         <n>     Number of user ops to send concurrently (default: 3)
- *   --fail-count    <n>     How many of those ops should intentionally fail (default: 0)
- *                           Failed ops attempt to send 999 ETH (exceeds balance) so the
- *                           inner call reverts — success: false in the receipt.
+ *   --fail-count    <n>     Additionally send this many ops that will fail (default: 0)
+ *                           Each "fail" op reuses an existing account and sends a second
+ *                           UserOp (nonce key=1) that sends 90% of balance — the first
+ *                           op (key=0) already exhausted the ETH by the time the bundle
+ *                           executes, so key=1 reverts → success: false.
  *   --ep-version    <ver>   EntryPoint version: 0.6 | 0.7 | 0.8 | 0.9 (default: 0.7)
  *   --accounts-file <path>  JSON file used to persist / reuse generated private keys
  *                           (default: .accounts-cache.json next to this script)
@@ -82,6 +84,32 @@ const TO_ADDRESS: Address = "0x23B608675a2B2fB1890d3ABBd85c5775c51691d5"
 
 const TOKEN_CONTRACT: Address = "0x1eb25d1f19adaf8cb75a17677aea5167705deb8a"
 const MINT_AMOUNT = BigInt(0) * BigInt(1e18) // 0 tokens (adjust as needed)
+
+const ERC721_CONTRACT: Address = "0x2132c0943566a29bc6aa4460fca8f3b9e5ab80fa"
+
+const erc721SafeMintAbi = [
+    {
+        name: "safeMint",
+        type: "function",
+        stateMutability: "nonpayable",
+        inputs: [{ name: "to", type: "address" }],
+        outputs: []
+    }
+] as const
+
+function erc721Calls(to: Address) {
+    return [
+        {
+            to: ERC721_CONTRACT,
+            value: 0n,
+            data: encodeFunctionData({
+                abi: erc721SafeMintAbi,
+                functionName: "safeMint",
+                args: [to]
+            })
+        }
+    ]
+}
 
 function erc20Calls(account: Address, recipient: Address) {
     return [
@@ -220,7 +248,7 @@ async function main() {
     console.log(`  rpc URL       : ${rpcUrl}`)
     console.log(`  alto RPC      : ${altoRpc}`)
     console.log(`  EP version    : ${epVersion}  (${entryPoint})`)
-    console.log(`  user ops      : ${count}  (${failCount} intentionally failing)`)
+    console.log(`  user ops      : ${count} regular + ${failCount} fail (total ${count + failCount})`)
     console.log(`  fund amount   : ${fundAmount} ETH each`)
     console.log(`  accounts file : ${accountsFile}`)
     console.log("==================================\n")
@@ -325,35 +353,55 @@ async function main() {
     // -----------------------------------------------------------------------
     // Submit all user ops concurrently — collect hashes, don't wait for mining
     // -----------------------------------------------------------------------
-    console.log(`\n[send] submitting ${count} user ops concurrently …`)
+    console.log(`\n[send] submitting ${count} regular + ${failCount} fail ops …`)
 
-    const userOpHashes = await Promise.all(
-        smartAccountClients.map(async (client, i) => {
+    type OpEntry = { hash: `0x${string}`; shouldFail: boolean }
+
+    // Regular ops: each account sends one UserOp with ETH transfer + ERC20 calls
+    const regularOpPromises: Promise<OpEntry>[] = smartAccountClients.map(
+        async (client, i) => {
             const accountAddress = accounts[i].address
-            const shouldFail = i < failCount
-
-            // A call that sends 999 ETH will always revert (insufficient balance),
-            // producing success: false in the receipt while still being a valid UserOp.
-            const calls = shouldFail
-                ? [{ to: TO_ADDRESS, value: parseEther("999"), data: "0x" as `0x${string}` }]
-                : [
-                    { to: TO_ADDRESS, value: parseEther("0.001"), data: "0x" as `0x${string}` },
-                    ...erc20Calls(accountAddress, TO_ADDRESS)
-                  ]
-
-            const hash = await client.sendUserOperation({ calls })
-            console.log(
-                `  [${i + 1}] submitted → ${hash}${shouldFail ? "  (expected: FAIL)" : "  (expected: ok)"}`
-            )
-            return { hash, shouldFail }
-        })
+            const hash = await client.sendUserOperation({
+                calls: [
+                    // Send most of the balance (0.09 ETH) so the parallel fail op can't
+                    { to: TO_ADDRESS, value: parseEther("0.09"), data: "0x" as `0x${string}` },
+                    ...erc20Calls(accountAddress, TO_ADDRESS),
+                    ...erc721Calls(accountAddress)
+                ]
+            })
+            console.log(`  [reg ${i + 1}] submitted → ${hash}`)
+            return { hash, shouldFail: false }
+        }
     )
+
+    // Fail ops: reuse accounts[0..failCount-1], send a SECOND op per account using
+    // nonce key=1 (parallel to key=0). Both estimate fine independently (full balance
+    // visible during simulation), but key=0 runs first in the bundle and sends 0.09 ETH,
+    // leaving only ~0.007 ETH — not enough for key=1 to also send 0.09 ETH → reverts.
+    // Nonce encoding: (key << 64) | sequence — for key=1, seq=0: (1n << 64n)
+    const failOpPromises: Promise<OpEntry>[] = Array.from(
+        { length: failCount },
+        async (_, i) => {
+            const client = smartAccountClients[i % smartAccountClients.length]
+            const nonceKey1 = 1n << 64n  // key=1, sequence=0 (first use of this key)
+            const hash = await client.sendUserOperation({
+                calls: [
+                    { to: TO_ADDRESS, value: parseEther("0.09"), data: "0x" as `0x${string}` }
+                ],
+                nonce: nonceKey1
+            })
+            console.log(`  [fail ${i + 1}] submitted → ${hash}  (expected: FAIL — nonce key=1)`)
+            return { hash, shouldFail: true }
+        }
+    )
+
+    const allOps = await Promise.all([...regularOpPromises, ...failOpPromises])
 
     // -----------------------------------------------------------------------
     // Trigger one bundle containing all queued ops
     // -----------------------------------------------------------------------
     console.log(
-        `\n[bundle] ${userOpHashes.length} ops in mempool – triggering bundle …`
+        `\n[bundle] ${allOps.length} ops in mempool – triggering bundle …`
     )
     await sendBundleNow(altoRpc)
 
@@ -363,7 +411,7 @@ async function main() {
     console.log("[wait] waiting for receipts …\n")
 
     const receipts = await Promise.all(
-        userOpHashes.map(async ({ hash, shouldFail }, i) => {
+        allOps.map(async ({ hash, shouldFail }, i) => {
             const receipt = await pimlicoClient.waitForUserOperationReceipt({ hash })
             const expected = shouldFail ? "FAIL" : "ok"
             const actual = receipt.success ? "ok" : "FAIL"
@@ -440,9 +488,9 @@ main().catch((err) => {
  *      # Defaults: 3 user ops, EntryPoint v0.7, localhost URLs
  *      pnpm tsx test/e2e/send-multiple-user-ops.ts
  *
- *      # 5 ops total, 2 intentionally failing:
+ *      # 3 regular ops + 2 intentionally failing ops (same accounts, nonce key=1):
  *      pnpm tsx test/e2e/send-multiple-user-ops.ts \
- *        --count      5 \
+ *        --count      3 \
  *        --fail-count 2
  *
  *      # Conflux eSpace testnet:
